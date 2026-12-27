@@ -34,12 +34,15 @@ import type {TorrentTracker} from '@shared/types/TorrentTracker';
 import type {TransferSummary} from '@shared/types/TransferData';
 
 import {fetchUrls} from '../../util/fetchUtil';
+import {createLogger} from '../../util/logger';
 import {hasCompleteFiles} from '../../util/torrentFileUtil';
 import BaseClientGatewayService, {type ClientGatewayService} from '../clientGatewayService';
 import {delugeCapabilities} from './capabilities';
 import ClientRequestManager from './clientRequestManager';
 import {DelugeCoreTorrentFilePriority} from './types/DelugeCoreMethods';
 import {getTorrentStatusFromStatuses, processTorrentTracker} from './util/torrentPropertiesUtil';
+
+const logger = createLogger('deluge-gateway');
 
 const InvalidLabelError = createError('DELUGE_INVALID_LABEL', '%s', 400);
 
@@ -360,6 +363,8 @@ class DelugeClientGatewayService extends BaseClientGatewayService implements Cli
   }
 
   async fetchTorrentList(): Promise<TorrentListSummary> {
+    const startedAt = Date.now();
+    logger.debug('Fetching Deluge torrent list');
     return this.clientRequestManager
       .coreGetTorrentsStatus([
         'active_time',
@@ -391,6 +396,10 @@ class DelugeClientGatewayService extends BaseClientGatewayService implements Cli
       ])
       .then(this.processClientRequestSuccess, this.processClientRequestError)
       .then(async (torrentsStatus) => {
+        logger.debug(
+          {elapsedMs: Date.now() - startedAt, torrentCount: Object.keys(torrentsStatus).length},
+          'Received Deluge torrent statuses',
+        );
         this.emit('PROCESS_TORRENT_LIST_START');
 
         const dateNowSeconds = Math.ceil(Date.now() / 1000);
@@ -452,7 +461,15 @@ class DelugeClientGatewayService extends BaseClientGatewayService implements Cli
         };
 
         this.emit('PROCESS_TORRENT_LIST_END', torrentListSummary);
+        logger.debug(
+          {elapsedMs: Date.now() - startedAt, torrentCount: Object.keys(torrentList).length},
+          'Processed Deluge torrent list',
+        );
         return torrentListSummary;
+      })
+      .catch((error) => {
+        logger.debug({err: error, elapsedMs: Date.now() - startedAt}, 'Failed to fetch Deluge torrent list');
+        throw error;
       });
   }
 
@@ -549,9 +566,14 @@ class DelugeClientGatewayService extends BaseClientGatewayService implements Cli
 
   private getLabelPluginStatus(): Promise<boolean> {
     // Share the activity stream's concurrent lookups, but don't cache plugin state across requests.
-    this.labelCheck ??= this.hasLabelPlugin().finally(() => {
-      this.labelCheck = undefined;
-    });
+    this.labelCheck ??= this.hasLabelPlugin()
+      .then((hasLabelPlugin) => {
+        logger.debug({hasLabelPlugin}, 'Checked Deluge Label plugin status');
+        return hasLabelPlugin;
+      })
+      .finally(() => {
+        this.labelCheck = undefined;
+      });
     return this.labelCheck;
   }
 
@@ -582,11 +604,14 @@ class DelugeClientGatewayService extends BaseClientGatewayService implements Cli
   }
 
   async testGateway(): Promise<void> {
-    await this.clientRequestManager
-      .daemonGetMethodList()
-      .then(this.processClientRequestSuccess, () =>
-        this.clientRequestManager.reconnect().then(this.processClientRequestSuccess, this.processClientRequestError),
-      );
+    logger.debug('Testing Deluge gateway connection');
+    await this.clientRequestManager.daemonGetMethodList().then(this.processClientRequestSuccess, (error) => {
+      logger.info({err: error}, 'Deluge gateway test failed; reconnecting');
+      return this.clientRequestManager
+        .reconnect()
+        .then(this.processClientRequestSuccess, this.processClientRequestError);
+    });
+    logger.debug('Deluge gateway test completed');
   }
 }
 

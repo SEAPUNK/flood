@@ -7,14 +7,39 @@ import type {TransferHistory} from '../../shared/types/TransferData';
 import type {DiskUsageSummary} from '../models/DiskUsage';
 import DiskUsage from '../models/DiskUsage';
 import ServerEvent from '../models/ServerEvent';
+import {createLogger} from '../util/logger';
 import {getRequiredAuthContext} from './authenticate';
 
+const logger = createLogger('activity-stream');
+
 export default async (req: FastifyRequest, reply: FastifyReply) => {
-  const {services: serviceInstances} = getRequiredAuthContext(req);
+  const {services: serviceInstances, user} = getRequiredAuthContext(req);
+  const client = user?.client?.client;
+  const snapshotStartedAt = Date.now();
+
+  logger.info({client, username: user?.username}, 'Starting activity stream snapshot');
 
   reply.sse.keepAlive();
   const serverEvent = new ServerEvent(reply);
+  const fetchTorrentListStartedAt = Date.now();
   const fetchTorrentList = serviceInstances.torrentService.fetchTorrentList();
+  fetchTorrentList.then(
+    (torrentListSummary) => {
+      logger.info(
+        {
+          elapsedMs: Date.now() - fetchTorrentListStartedAt,
+          torrentCount: torrentListSummary ? Object.keys(torrentListSummary.torrents).length : null,
+        },
+        'Initial torrent list fetch resolved',
+      );
+    },
+    (error) => {
+      logger.warn(
+        {err: error, elapsedMs: Date.now() - fetchTorrentListStartedAt},
+        'Initial torrent list fetch rejected',
+      );
+    },
+  );
 
   // Hook into events and stop listening when connection is closed
   const handleEvents = <T extends TypedEmitter<EventMap>>(
@@ -35,6 +60,7 @@ export default async (req: FastifyRequest, reply: FastifyReply) => {
 
   // Don't proceed if client connection setting is unusable
   if (serviceInstances.clientGatewayService == null) {
+    logger.warn({client}, 'No client gateway service available; aborting activity stream snapshot');
     return;
   }
 
@@ -45,9 +71,20 @@ export default async (req: FastifyRequest, reply: FastifyReply) => {
     });
   });
 
+  logger.debug(
+    {client, errorCount: serviceInstances.clientGatewayService.errorCount},
+    'Checked client connection state before snapshot',
+  );
+
   // Trigger a retry if client connection failed
   if (serviceInstances.clientGatewayService.errorCount !== 0) {
-    serviceInstances.clientGatewayService.testGateway().catch(console.error);
+    logger.info(
+      {client, errorCount: serviceInstances.clientGatewayService.errorCount},
+      'Client connection has errors; triggering gateway retry',
+    );
+    serviceInstances.clientGatewayService.testGateway().catch((error) => {
+      logger.warn({err: error, client}, 'Gateway retry from activity stream failed');
+    });
   }
 
   // Transfer history
@@ -66,23 +103,31 @@ export default async (req: FastifyRequest, reply: FastifyReply) => {
         };
         serverEvent.emit(Date.now(), 'TRANSFER_HISTORY_FULL_UPDATE', fallbackHistory);
       }
+
+      logger.debug(
+        {client, hasSnapshot: snapshot != null, elapsedMs: Date.now() - snapshotStartedAt},
+        'Emitted transfer history snapshot',
+      );
     },
-    () => undefined,
+    (error) => {
+      logger.warn({err: error, client}, 'Failed to load transfer history snapshot');
+    },
   );
 
   // Client capabilities, cached on the gateway until the connection is re-established,
   // together with the complete category and tag lists fetched once per connection.
+  logger.debug({client}, 'Fetching client capabilities, categories, and tags');
   const [clientCapabilities, clientCategories, clientTags] = await Promise.all([
     serviceInstances.clientGatewayService.getCapabilities().catch((error): null => {
-      console.error(error);
+      logger.warn({err: error, client}, 'Failed to fetch client capabilities');
       return null;
     }),
     serviceInstances.clientGatewayService.getCategories().catch((error): Array<string> => {
-      console.error(error);
+      logger.warn({err: error, client}, 'Failed to fetch client categories');
       return [];
     }),
     serviceInstances.clientGatewayService.getTags().catch((error): null => {
-      console.error(error);
+      logger.warn({err: error, client}, 'Failed to fetch client tags');
       return null;
     }),
   ]);
@@ -91,6 +136,16 @@ export default async (req: FastifyRequest, reply: FastifyReply) => {
     categories: clientCategories,
     tags: clientTags,
   });
+  logger.debug(
+    {
+      client,
+      hasCapabilities: clientCapabilities != null,
+      categoryCount: clientCategories.length,
+      tagCount: clientTags?.length ?? null,
+      elapsedMs: Date.now() - snapshotStartedAt,
+    },
+    'Emitted client capabilities snapshot',
+  );
 
   // Disk usage
   const disks = DiskUsage.getDiskUsage();
@@ -100,7 +155,16 @@ export default async (req: FastifyRequest, reply: FastifyReply) => {
   });
 
   // Torrent list
+  logger.debug({client}, 'Waiting for initial torrent list fetch before emitting remaining snapshot');
   const torrentList = (await fetchTorrentList) || serviceInstances.torrentService.getTorrentListSummary();
+  logger.info(
+    {
+      client,
+      torrentCount: Object.keys(torrentList.torrents).length,
+      elapsedMs: Date.now() - snapshotStartedAt,
+    },
+    'Emitting initial torrent list snapshot',
+  );
   serverEvent.emit(torrentList.id, 'TORRENT_LIST_FULL_UPDATE', torrentList.torrents);
   handleEvents(
     serviceInstances.torrentService,
@@ -135,4 +199,6 @@ export default async (req: FastifyRequest, reply: FastifyReply) => {
     const {data, id} = payload;
     serverEvent.emit(id, 'NOTIFICATION_COUNT_CHANGE', data);
   });
+
+  logger.info({client, elapsedMs: Date.now() - snapshotStartedAt}, 'Completed activity stream snapshot');
 };

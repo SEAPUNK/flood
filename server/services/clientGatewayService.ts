@@ -30,8 +30,11 @@ import type {TransferSummary} from '@shared/types/TransferData';
 import type TypedEmitter from 'typed-emitter';
 
 import config from '../../config';
+import {createLogger} from '../util/logger';
 import type {ServiceInstances} from '.';
 import BaseService from './BaseService';
+
+const logger = createLogger('client-gateway-service');
 
 type ClientGatewayServiceEvents = {
   CLIENT_CONNECTION_STATE_CHANGE: (isConnected: boolean) => void;
@@ -291,11 +294,20 @@ abstract class BaseClientGatewayService extends BaseService<ClientGatewayService
 
   startTimer() {
     if (this.retryTimer === null) {
+      const delay = config.torrentClientPollInterval * this.errorCount;
+      logger.debug(
+        {client: this.user?.client?.client, username: this.user?.username, errorCount: this.errorCount, delay},
+        'Scheduling client backend retry',
+      );
       this.retryTimer = setTimeout(() => {
         this.errorCount += 1;
         this.destroyTimer();
+        logger.info(
+          {client: this.user?.client?.client, username: this.user?.username, errorCount: this.errorCount},
+          'Retrying client backend connection',
+        );
         this.testGateway().catch(() => undefined);
-      }, config.torrentClientPollInterval * this.errorCount);
+      }, delay);
     }
   }
 
@@ -303,6 +315,10 @@ abstract class BaseClientGatewayService extends BaseService<ClientGatewayService
     this.destroyTimer();
 
     if (this.errorCount !== 0) {
+      logger.info(
+        {client: this.user?.client?.client, username: this.user?.username, errorCount: this.errorCount},
+        'Client backend connection recovered',
+      );
       this.errorCount = 0;
       this.capabilitiesPromise = null;
       this.emit('CLIENT_CONNECTION_STATE_CHANGE', true);
@@ -313,8 +329,17 @@ abstract class BaseClientGatewayService extends BaseService<ClientGatewayService
 
   processClientRequestError = (error: Error) => {
     if (this.errorCount === 0) {
+      logger.warn(
+        {err: error, client: this.user?.client?.client, username: this.user?.username},
+        'Client backend request failed',
+      );
       this.errorCount += 1;
       this.emit('CLIENT_CONNECTION_STATE_CHANGE', false);
+    } else {
+      logger.debug(
+        {err: error, client: this.user?.client?.client, username: this.user?.username, errorCount: this.errorCount},
+        'Client backend request failed while already disconnected',
+      );
     }
 
     this.startTimer();

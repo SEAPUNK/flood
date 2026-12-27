@@ -56,6 +56,7 @@ class TorrentService extends BaseService<TorrentServiceEvents> {
   }
 
   deferFetchTorrentList() {
+    logger.debug({delay: this.pollInterval, client: this.user?.client?.client}, 'Scheduling next torrent list fetch');
     this.pollTimeout = setTimeout(this.fetchTorrentList, this.pollInterval);
   }
 
@@ -71,6 +72,8 @@ class TorrentService extends BaseService<TorrentServiceEvents> {
     if (this.pollTimeout != null) {
       clearTimeout(this.pollTimeout);
     }
+
+    logger.debug({client: this.user?.client?.client}, 'Requesting torrent list from client backend');
 
     return (
       this.services?.clientGatewayService
@@ -120,6 +123,10 @@ class TorrentService extends BaseService<TorrentServiceEvents> {
 
     this.deferFetchTorrentList();
 
+    logger.debug(
+      {client: this.user?.client?.client, torrentCount: Object.keys(this.torrentListSummary.torrents).length},
+      'Torrent list fetched from client backend',
+    );
     this.emit('FETCH_TORRENT_LIST_SUCCESS');
     return this.torrentListSummary;
   };

@@ -1,6 +1,10 @@
 import type {ServerEvents} from '@shared/types/ServerEvents';
 import type {FastifyReply} from 'fastify';
 
+import {createLogger} from '../util/logger';
+
+const logger = createLogger('server-event');
+
 class ServerEvent {
   reply: FastifyReply;
 
@@ -15,7 +19,9 @@ class ServerEvent {
         event: eventType,
         data: data,
       })
-      .catch(() => {});
+      .catch((error) => {
+        logger.warn({err: error, eventType}, 'Failed to send server event');
+      });
   }
 }
 

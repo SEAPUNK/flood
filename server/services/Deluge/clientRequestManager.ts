@@ -6,6 +6,7 @@ import {deflate, inflate} from 'node:zlib';
 
 import type {DelugeConnectionSettings} from '@shared/schema/ClientConnectionSettings';
 
+import {createLogger} from '../../util/logger';
 import type {
   DelugeCorePreferences,
   DelugeCoreSessionStatuses,
@@ -16,6 +17,8 @@ import type {
 import type {RencodableArray, RencodableData, RencodableObject} from './util/rencode';
 import {decode, encode} from './util/rencode';
 import {DELUGE_RPC_PROTOCOL_VERSION, DelugeRpcFrameDecoder} from './util/rpcFrameDecoder';
+
+const logger = createLogger('deluge-request-manager');
 
 const protocolVerBuf = Buffer.alloc(1);
 protocolVerBuf[0] = DELUGE_RPC_PROTOCOL_VERSION;
@@ -28,6 +31,7 @@ enum DelugeRpcResponseType {
 
 class ClientRequestManager {
   private connectionSettings: DelugeConnectionSettings;
+  private connectionAttempt = 0;
   private requestId = 0;
   private requestQueue: Record<number, [(data: RencodableData) => void, (err: Error) => void]> = {};
   private rpc?: Promise<tls.TLSSocket>;
@@ -37,35 +41,56 @@ class ClientRequestManager {
 
   private receive(data: Buffer): void {
     const response = decode(data) as RencodableArray;
-    switch (response[0]) {
+    const messageType = response[0];
+    const requestId = response[1];
+    logger.debug({messageType, requestId}, 'Received Deluge RPC message');
+    switch (messageType) {
       case DelugeRpcResponseType.RESPONSE: {
         const [, request_id, return_value] = response;
-        const [resolve] = this.requestQueue[request_id as number] ?? [];
+        const pendingRequest = this.requestQueue[request_id as number];
+        if (pendingRequest == null) {
+          logger.warn({requestId: request_id}, 'Received Deluge RPC response without a pending request');
+        }
 
         delete this.requestQueue[request_id as number];
-        resolve?.(return_value);
+        logger.debug({requestId: request_id}, 'Resolved Deluge RPC response');
+        pendingRequest?.[0]?.(return_value);
 
         return;
       }
       case DelugeRpcResponseType.ERROR: {
         const [, request_id, exception_type, exception_msg] = response;
-        const [, reject] = this.requestQueue[request_id as number] ?? [];
+        const pendingRequest = this.requestQueue[request_id as number];
+        if (pendingRequest == null) {
+          logger.warn({requestId: request_id}, 'Received Deluge RPC error without a pending request');
+        }
 
         delete this.requestQueue[request_id as number];
-        reject?.(new Error(`${JSON.stringify(exception_type)}: ${JSON.stringify(exception_msg)}`));
+        logger.warn(
+          {requestId: request_id, exceptionType: exception_type, exceptionMsg: exception_msg},
+          'Received Deluge RPC error response',
+        );
+        pendingRequest?.[1]?.(new Error(`${JSON.stringify(exception_type)}: ${JSON.stringify(exception_msg)}`));
 
         return;
       }
       case DelugeRpcResponseType.EVENT: {
+        logger.debug({event: response[1]}, 'Ignored Deluge RPC event');
         return;
       }
       default: {
+        logger.warn({messageType}, 'Ignored unknown Deluge RPC message type');
         return;
       }
     }
   }
 
   private rejectPendingRequests(error: Error): void {
+    const pendingRequestIds = Object.keys(this.requestQueue);
+    if (pendingRequestIds.length > 0) {
+      logger.debug({pendingRequestIds, reason: error.message}, 'Rejecting pending Deluge RPC requests');
+    }
+
     for (const [, reject] of Object.values(this.requestQueue)) {
       reject(error);
     }
@@ -74,18 +99,27 @@ class ClientRequestManager {
   }
 
   private async methodCall(request: [string, RencodableArray, RencodableObject], auth = true): Promise<RencodableData> {
+    const method = request[0];
+    const connectionStartedAt = Date.now();
+    logger.debug({method, auth}, 'Waiting for Deluge RPC connection');
     const rpc = await (auth ? this.rpcWithAuth : this.rpc);
     if (rpc == undefined) {
+      logger.warn({method, auth, err: this.connectionError}, 'Deluge RPC is not connected');
       throw new Error('RPC is not connected.', {cause: this.connectionError});
     }
 
     const requestId = this.requestId++;
+    logger.debug(
+      {method, requestId, auth, connectionWaitMs: Date.now() - connectionStartedAt},
+      'Sending Deluge RPC request',
+    );
 
     return await new Promise<RencodableData>((resolve, reject) => {
       this.requestQueue[requestId] = [resolve, reject];
 
       deflate(encode([[requestId, ...request]]), (err, payloadBuf) => {
         if (err) {
+          logger.warn({method, requestId, err}, 'Failed to compress Deluge RPC request');
           delete this.requestQueue[requestId];
           reject(err);
           return;
@@ -93,12 +127,14 @@ class ClientRequestManager {
 
         const {length} = payloadBuf;
         if (length > 0xff_ff_ff_ff) {
+          logger.warn({method, requestId, payloadBytes: length}, 'Deluge RPC request payload is too large');
           delete this.requestQueue[requestId];
           reject(new Error('Payload is too large.'));
           return;
         }
 
         if (this.activeSocket !== rpc) {
+          logger.warn({method, requestId}, 'Dropping Deluge RPC request because the connection was replaced');
           delete this.requestQueue[requestId];
           reject(new Error('RPC is not connected.', {cause: this.connectionError}));
           return;
@@ -107,6 +143,7 @@ class ClientRequestManager {
         const lengthBuf = Buffer.alloc(4);
         lengthBuf.writeUInt32BE(length, 0);
 
+        logger.debug({method, requestId, payloadBytes: length}, 'Writing Deluge RPC request to socket');
         rpc.write(Buffer.concat([protocolVerBuf, lengthBuf, payloadBuf]));
       });
     });
@@ -114,9 +151,18 @@ class ClientRequestManager {
 
   private connect(): Promise<tls.TLSSocket> {
     return new Promise<tls.TLSSocket>((resolve, reject) => {
+      const attempt = ++this.connectionAttempt;
+      logger.info(
+        {attempt, host: this.connectionSettings.host, port: this.connectionSettings.port},
+        'Connecting to Deluge RPC',
+      );
+
       this.rejectPendingRequests(new Error('Session is no longer active.'));
       this.requestId = 0;
 
+      if (this.activeSocket != null) {
+        logger.debug({attempt}, 'Destroying previous Deluge RPC socket');
+      }
       this.activeSocket?.destroy();
       this.activeSocket = undefined;
       this.connectionError = undefined;
@@ -133,9 +179,11 @@ class ClientRequestManager {
 
       const handleError = (error: Error) => {
         if (this.activeSocket !== tlsSocket) {
+          logger.debug({attempt, err: error}, 'Ignoring event from stale Deluge RPC connection');
           return;
         }
 
+        logger.warn({attempt, err: error}, 'Deluge RPC connection failed');
         this.activeSocket = undefined;
         this.connectionError = error;
         this.rpcWithAuth = this.rpc = undefined;
@@ -149,11 +197,14 @@ class ClientRequestManager {
       tlsSocket.once('close', () => handleError(new Error('Deluge RPC connection closed.')));
 
       tlsSocket.on('secureConnect', () => {
+        logger.info({attempt}, 'Deluge RPC connection established');
         tlsSocket.on('data', (chunk: Buffer) => {
+          logger.debug({attempt, chunkBytes: chunk.length}, 'Received Deluge RPC data chunk');
           let payloads: Buffer[];
           try {
             payloads = frameDecoder.push(chunk);
           } catch (e) {
+            logger.warn({attempt, err: e}, 'Failed to decode Deluge RPC frame');
             handleError(e as Error);
             return;
           }
@@ -161,10 +212,12 @@ class ClientRequestManager {
           for (const payload of payloads) {
             inflate(payload, (err, data) => {
               if (this.activeSocket !== tlsSocket) {
+                logger.debug({attempt}, 'Ignoring inflated payload from stale Deluge RPC connection');
                 return;
               }
 
               if (err) {
+                logger.warn({attempt, err}, 'Failed to decompress Deluge RPC payload');
                 handleError(err);
                 return;
               }
@@ -172,6 +225,7 @@ class ClientRequestManager {
               try {
                 this.receive(data);
               } catch (e) {
+                logger.warn({attempt, err: e}, 'Failed to decode Deluge RPC message');
                 handleError(e as Error);
               }
             });
@@ -292,6 +346,7 @@ class ClientRequestManager {
   }
 
   async daemonLogin(): Promise<void> {
+    logger.debug({username: this.connectionSettings.username}, 'Authenticating with Deluge RPC');
     const client_version = await this.daemonInfo();
 
     const {host, username, password} = this.connectionSettings;
@@ -310,10 +365,18 @@ class ClientRequestManager {
     }
 
     await this.methodCall(['daemon.login', [username, actualPassword], {client_version}], false);
+    logger.info({username}, 'Authenticated with Deluge RPC');
   }
 
   async reconnect(): Promise<void> {
-    await (this.rpcWithAuth = (this.rpc = this.connect()).then((rpc) => this.daemonLogin().then(() => rpc)));
+    logger.info('Reconnecting Deluge RPC session');
+    try {
+      await (this.rpcWithAuth = (this.rpc = this.connect()).then((rpc) => this.daemonLogin().then(() => rpc)));
+      logger.info('Deluge RPC session reconnected');
+    } catch (error) {
+      logger.warn({err: error}, 'Deluge RPC session reconnect failed');
+      throw error;
+    }
   }
 
   constructor(connectionSettings: DelugeConnectionSettings) {
